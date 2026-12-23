@@ -51,6 +51,8 @@ class ReportStore:
             recording_columns = {row[1] for row in self._db.execute('PRAGMA table_info(recordings)')}
             if 'storage_uri' not in recording_columns:
                 self._db.execute('ALTER TABLE recordings ADD COLUMN storage_uri TEXT')
+            if 'canonical_sha256' not in recording_columns:
+                self._db.execute('ALTER TABLE recordings ADD COLUMN canonical_sha256 TEXT')
             with self._db:
                 # Preserve old request bodies and identities. Their acceptance by Web is
                 # unknown, so an upgrade must not silently rewrite and replay them.
@@ -106,6 +108,8 @@ class ReportStore:
                 raise ValueError('unknown file')
             if row['state'] in ('FINALIZED', 'DONE', 'ERROR'):
                 return False
+            if phase == 'update' and (row['state'] != 'OPEN' or row['canonical_sha256']):
+                return False
             # Keep at most one undelivered periodic snapshot; closing is never dropped.
             if phase == 'update' and self._db.execute(
                     "SELECT 1 FROM outbox WHERE file_key=? AND phase='update' AND state!='SENT'",
@@ -120,14 +124,25 @@ class ReportStore:
                               'FINALIZED' if phase == 'close' else row['state'], file_key))
             return True
 
+    def stage_canonical(self, path, reason, closed_at, sha256):
+        with self._lock, self._db:
+            result = self._db.execute(
+                """UPDATE recordings SET canonical_sha256=?, close_reason=?, closed_at=?
+                   WHERE path=? AND state='OPEN'""", (sha256, reason, closed_at, path))
+            if result.rowcount != 1:
+                raise ValueError('cannot prepare canonical file for an inactive recording')
+
     def mark_closed(self, path, reason, closed_at):
         with self._lock, self._db:
-            self._db.execute("UPDATE recordings SET state='CLOSED',close_reason=?,closed_at=? WHERE path=? AND state='OPEN'",
-                             (reason, closed_at, path))
+            self._db.execute(
+                """UPDATE recordings SET state='CLOSED', close_reason=?, closed_at=?,
+                   canonical_sha256=CASE WHEN ?='ABORTED' THEN NULL ELSE canonical_sha256 END
+                   WHERE path=? AND state='OPEN'""", (reason, closed_at, reason, path))
 
     def recover(self, closed_at, reason):
         with self._lock, self._db:
-            self._db.execute("UPDATE recordings SET state='CLOSED',closed_at=?,close_reason=? WHERE state='OPEN'",
+            self._db.execute("""UPDATE recordings SET state='CLOSED',closed_at=COALESCE(closed_at,?),
+                             close_reason=COALESCE(close_reason,?) WHERE state='OPEN'""",
                              (closed_at, reason))
 
     def recordings(self):
@@ -157,6 +172,15 @@ class ReportStore:
     def block_file(self, file_key, error):
         with self._lock, self._db:
             self._db.execute("UPDATE recordings SET state='ERROR',error=? WHERE file_key=?", (error, file_key))
+
+    def block_scanned_file(self, row, error):
+        with self._lock, self._db:
+            # A live scan can overlap canonical publication and observe a replaced inode.
+            result = self._db.execute(
+                """UPDATE recordings SET state='ERROR',error=?
+                   WHERE file_key=? AND state=? AND canonical_sha256 IS ?""",
+                (error, row['file_key'], row['state'], row['canonical_sha256']))
+            return result.rowcount == 1
 
     def retry_blocked(self, file_key):
         with self._lock, self._db:

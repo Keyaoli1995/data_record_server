@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import stat
 import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Iterable
+from typing import Callable, Iterable
 
 
 @dataclass(frozen=True)
@@ -31,16 +33,35 @@ def _gps_time_ms(value: object) -> int:
     raise ValueError("invalid gpsTime")
 
 
-def _atomic_write(path: Path, lines: Iterable[str]) -> None:
+def _atomic_write(
+    path: Path,
+    lines: Iterable[str],
+    *,
+    preserve_access: bool = False,
+    before_publish: Callable[[str], None] | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as stream:
+        previous = path.stat() if preserve_access else None
+    except FileNotFoundError:
+        previous = None
+    descriptor, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    digest = hashlib.sha256() if before_publish is not None else None
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
             for line in lines:
-                stream.write(line)
-                stream.write("\n")
+                raw = (line + "\n").encode("utf-8")
+                stream.write(raw)
+                if digest is not None:
+                    digest.update(raw)
+            if previous is not None:
+                if os.fstat(stream.fileno()).st_gid != previous.st_gid:
+                    os.fchown(stream.fileno(), -1, previous.st_gid)
+                os.fchmod(stream.fileno(), stat.S_IMODE(previous.st_mode))
             stream.flush()
             os.fsync(stream.fileno())
+        if before_publish is not None and digest is not None:
+            before_publish(digest.hexdigest())
         os.replace(name, path)
     except BaseException:
         try:
@@ -58,6 +79,7 @@ def canonicalize_jsonl_files(
     opened_at: datetime,
     closed_at: datetime,
     tolerance: timedelta,
+    before_publish: Callable[[str], None] | None = None,
 ) -> CanonicalizeResult:
     """Sort valid session records and atomically publish the canonical view.
 
@@ -99,11 +121,14 @@ def canonicalize_jsonl_files(
                 order += 1
 
     accepted.sort(key=lambda item: (item[0], item[1]))
+    _atomic_write(quarantine_path, quarantined)
     # An input that has no usable gpsTime must not erase the live preview
     # file.  The caller may use that preview for diagnostic-only recordings.
     if accepted or not output_path.exists():
-        _atomic_write(output_path, (line for _, _, line in accepted))
-    _atomic_write(quarantine_path, quarantined)
+        _atomic_write(
+            output_path, (line for _, _, line in accepted),
+            preserve_access=True, before_publish=before_publish,
+        )
     return CanonicalizeResult(
         record_count=len(accepted),
         quarantined_count=len(quarantined),

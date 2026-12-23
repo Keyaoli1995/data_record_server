@@ -47,10 +47,15 @@ class ReportingService:
     def register(self, path, device_id, opened_at):
         return self.store.register(path, device_id, opened_at)
 
+    def _close_reason(self, reason):
+        return {'idle_timeout':'IDLE_TIMEOUT', 'server_shutdown':self.config.shutdown_reason}.get(reason, 'ABORTED')
+
+    def stage_canonical(self, path, reason, when, sha256):
+        self.store.stage_canonical(path, self._close_reason(reason), when, sha256)
+
     def closed(self, path, reason, when):
-        mapped = {'idle_timeout':'IDLE_TIMEOUT', 'server_shutdown':self.config.shutdown_reason}.get(reason, 'ABORTED')
         with self._pending_lock:
-            self._pending[path] = (mapped, when)
+            self._pending[path] = (self._close_reason(reason), when)
         self.flush_closures()
 
     def flush_closures(self):

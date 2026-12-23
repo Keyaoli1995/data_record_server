@@ -211,6 +211,11 @@ class DeviceSession:
                     close_error = error
         if close_error is None and self._raw_paths and self._opened_at is not None:
             try:
+                def stage_canonical(sha256: str) -> None:
+                    self._reporting.stage_canonical(
+                        self.relative_path, reason, format_time(closed_at), sha256
+                    )
+
                 quarantine_path = (
                     self._data_dir / "connections" / "quarantine" /
                     f"{self._session_id}.jsonl"
@@ -222,6 +227,7 @@ class DeviceSession:
                     opened_at=self._opened_at,
                     closed_at=closed_at,
                     tolerance=timedelta(minutes=5),
+                    before_publish=stage_canonical if self._reporting is not None else None,
                 )
                 # Keep compatibility with diagnostic/test records that do not
                 # contain gpsTime: the arrival-order preview remains the file.

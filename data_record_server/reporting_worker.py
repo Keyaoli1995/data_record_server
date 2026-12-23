@@ -36,15 +36,17 @@ class ReportWorker:
             if row['state'] not in ('OPEN', 'CLOSED'):
                 self._scanners.pop(row['file_key'], None)
                 continue
+            if row['state'] == 'OPEN' and row['canonical_sha256']:
+                continue
             try:
                 self._prepare_file(row)
             except FileNotFoundError:
                 # Registration intentionally precedes file creation.
                 if row['state'] == 'CLOSED':
-                    self.store.block_file(row['file_key'], 'FILE_MISSING')
+                    self.store.block_scanned_file(row, 'FILE_MISSING')
             except (OSError, ValueError):
-                self.store.block_file(row['file_key'], 'FILE_INVALID_OR_UNREADABLE')
-                LOGGER.error('Recording scan blocked: fileKey=%s', row['file_key'])
+                if self.store.block_scanned_file(row, 'FILE_INVALID_OR_UNREADABLE'):
+                    LOGGER.error('Recording scan blocked: fileKey=%s', row['file_key'])
 
     def _prepare_file(self, row):
         path = self.root / row['path']
@@ -60,8 +62,10 @@ class ReportWorker:
             scanner = FileStats(row['device_id'], scanner.zone)
         scanner.scan(path, final=final)
         snapshot = scanner.snapshot()
-        # A restarted process must not send smaller statistics than a durable earlier snapshot.
-        if snapshot['sizeBytes'] < row['last_size']:
+        canonical_sha256 = row['canonical_sha256'] if final else None
+        if canonical_sha256 and canonical_sha256 != scanner.sha256:
+            raise ValueError('recording does not match prepared canonical file')
+        if not canonical_sha256 and snapshot['sizeBytes'] < row['last_size']:
             raise ValueError('recording is smaller than previously reported')
         saved_audit = json.loads(row['timezone_audit']) if row['timezone_audit'] else None
         if saved_audit and saved_audit.get('name'):
